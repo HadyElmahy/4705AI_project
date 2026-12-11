@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traffic Scene Grading</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; color: #172435; background: #f4f6f8; font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 1450px; margin: auto; padding: 24px clamp(16px, 4vw, 56px); }
+  h1 { margin: 0 0 12px; font-size: clamp(26px, 4vw, 38px); letter-spacing: -.035em; }
+  h2 { margin: 0; font-size: 20px; }
+  p { margin: 8px 0; }
+  .muted { color: #46576a; }
+  details, section { border-top: 1px solid #ccd5de; padding: 16px 0; }
+  summary { cursor: pointer; font-weight: 650; }
+  form, nav { display: flex; gap: 12px; align-items: end; flex-wrap: wrap; margin-top: 12px; }
+  label { display: block; font-weight: 600; }
+  input, select { display: block; max-width: 100%; margin-top: 4px; font: inherit; }
+  button, select { border: 1px solid #a6b4c3; background: white; color: inherit; padding: 7px 12px; border-radius: 6px; font: inherit; }
+  button:not(:disabled) { cursor: pointer; }
+  button:disabled { opacity: .5; }
+  button.primary { background: #164b81; color: white; border-color: #164b81; }
+  #workspace { display: grid; grid-template-columns: minmax(0,1.15fr) minmax(0,1fr); gap: 24px; align-items: start; }
+  #workspace[hidden] { display: none; }
+  figure { margin: 0; }
+  img { display: block; width: 100%; max-height: 65vh; object-fit: contain; background: #182533; border-radius: 8px; }
+  #caption { white-space: pre-wrap; padding: 10px 14px; background: white; border-left: 3px solid #164b81; overflow-wrap: anywhere; }
+  fieldset { border: 0; border-bottom: 1px solid #dce2e8; margin: 0 0 8px; padding: 0 0 8px; }
+  legend { font-weight: 650; padding: 0; }
+  .options { display: flex; gap: 8px; margin-top: 4px; }
+  .options label { display: flex; align-items: center; gap: 5px; background: white; border: 1px solid #a6b4c3; border-radius: 6px; padding: 4px 12px; cursor: pointer; }
+  .options label:has(:checked) { background: #dbeafe; border-color: #164b81; }
+  .options input { margin: 0; }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+  td, th { text-align: left; padding: 8px; border-bottom: 1px solid #dce2e8; }
+  @media (max-width: 850px) { #workspace { grid-template-columns: 1fr; } }
+</style>
+<main>
+  <header><h1>Traffic Scene Grading</h1></header>
+  <details id="setup" open>
+    <summary>Load a grading session</summary>
+    <p class="muted">Select one caption JSONL per run and the folder with the original photos. Select the same files again to resume in this browser.</p>
+    <form id="load">
+      <label>Model outputs <input id="outputs" type="file" accept=".jsonl" multiple required></label>
+      <label>Image folder <input id="photos" type="file" webkitdirectory multiple required></label>
+      <button class="primary" type="submit">Open shared sample</button>
+    </form>
+  </details>
+  <p id="status" class="muted" role="status"></p>
+  <section id="workspace" hidden>
+    <figure>
+      <img id="photo" alt="">
+      <nav aria-label="Sample navigation">
+        <button id="prev" type="button">Previous</button>
+        <label>Photo <select id="position"></select></label>
+        <button id="next" type="button">Next</button>
+      </nav>
+      <p id="image-id" class="muted"></p>
+    </figure>
+    <div>
+      <label>Model run <select id="run"></select></label>
+      <p id="caption"></p>
+      <div id="rubric"></div>
+      <p id="total" role="status"></p>
+      <button id="advance" class="primary" type="button">Next ungraded response</button>
+    </div>
+  </section>
+  <section id="results" hidden>
+    <h2>Model scores</h2>
+    <p class="muted">Final averages use the full shared sample.</p>
+    <table><thead><tr><th scope="col">Model run</th><th scope="col">Graded</th><th scope="col">Final average / 10</th></tr></thead><tbody></tbody></table>
+    <p><button id="export" type="button">Export grades (CSV)</button></p>
+  </section>
+</main>
+<script>
+const rubric = [
+  ['Object accuracy', 'Misses or misidentifies a road user (calls a cyclist a pedestrian, or misses a vehicle)', 'Major objects right, but a count or attribute is wrong ("a car" for a bus)', 'All visible road users correctly identified and counted'],
+  ['Scene completeness', 'Leaves out a safety-relevant element, such as a pedestrian near a crosswalk or an active signal', 'Covers the main scene but skips a secondary detail, such as lane markings or a parked car', 'Includes what a reviewer would need to understand the scene'],
+  ['Hallucinations', 'States an object, action, or condition the image does not support', 'Makes a plausible inference the image cannot confirm ("the driver seems cautious")', 'Every claim is supported by what is visible'],
+  ['Traffic context', 'Wrong weather, lighting, or road condition', 'Broad condition right, specific detail wrong (right weather, wrong road type)', 'All stated conditions match the image'],
+  ['Clarity', 'Ambiguous; a reader cannot tell what is claimed', 'Understandable but awkward or overloaded', 'Clear and concise'],
+];
+
+function parse(text) {
+  const rows = new Map();
+  for (const [index, line] of text.split(/\r?\n/).entries()) {
+    if (!line.trim()) continue;
+    let row;
+    try { row = JSON.parse(line); }
+    catch { throw new Error('Invalid JSON on line ' + (index + 1)); }
+    const id = row?.image_id;
+    if (typeof id !== 'string' || !id.trim()) throw new Error('Missing image_id on line ' + (index + 1));
+    if (row.error || typeof row.caption !== 'string' || !row.caption.trim()) continue;
+    const previous = rows.get(id);
+    if (previous && previous.caption !== row.caption) throw new Error('Conflicting captions for image_id: ' + id);
+    rows.set(id, row);
+  }
+  return rows;
+}
+
+function sample(runs, pictures) {
+  const ids = [...runs[0].keys()].filter(id => pictures.get(id) && runs.every(run => run.has(id)));
+  for (let i = ids.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+  }
+  return ids.slice(0, 20);
+}
+
+function totalScore(scores) {
+  return scores?.length === rubric.length && scores.every(score => Number.isInteger(score) && score >= 0 && score <= 2)
+    ? scores.reduce((sum, score) => sum + score, 0) : null;
+}
+
+function summarize(ids, grades) {
+  const totals = ids.map(id => totalScore(grades[id])).filter(score => score !== null);
+  return {count: totals.length, average: totals.length && totals.length === ids.length
+    ? totals.reduce((sum, score) => sum + score, 0) / totals.length : null};
+}
+
+// UI
+const $ = id => document.getElementById(id);
+let session, storageKey, runs, pictures, imageUrl, shownImage, photoReady = false;
+
+function save() {
+  try { localStorage.setItem(storageKey, JSON.stringify(session)); }
+  catch { $('status').textContent = 'Browser storage is unavailable. Export CSV before closing this page.'; }
+}
+
+$('load').addEventListener('submit', async event => {
+  event.preventDefault();
+  const submit = event.submitter;
+  submit.disabled = true;
+  try {
+    const files = [...$('outputs').files];
+    if (files.length < 2) throw new Error('Select at least two model output files.');
+    const incoming = await Promise.all(files.map(async file => {
+      const content = await file.text();
+      let rows;
+      try { rows = parse(content); }
+      catch (error) { throw new Error(file.name + ' — ' + error.message); }
+      const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content));
+      const key = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+      const model = rows.values().next().value?.model;
+      return {key, rows, label: model ? model + ' — ' + file.name : file.name};
+    }));
+    incoming.sort((a, b) => a.key.localeCompare(b.key));
+    if (new Set(incoming.map(run => run.key)).size !== incoming.length) throw new Error('Two selected files contain the same run. Select one copy.');
+    const images = new Map();
+    for (const file of $('photos').files) {
+      if (!/\.(jpe?g|png|webp|gif|avif)$/i.test(file.name)) continue;
+      const id = file.name.replace(/\.[^.]+$/, '');
+      images.set(id, images.has(id) ? null : file);
+    }
+    const key = 'traffic-grading-v1:' + incoming.map(run => run.key).join(':');
+    let saved;
+    try { saved = JSON.parse(localStorage.getItem(key) || 'null'); }
+    catch { saved = null; }
+    const shared = incoming[0].rows;
+    const complete = [...shared.keys()].filter(id => incoming.every(run => run.rows.has(id)));
+    const available = complete.filter(id => images.get(id)).length;
+    const ids = saved?.ids ?? sample(incoming.map(run => run.rows), images);
+    if (!ids.length) throw new Error('No photos match usable captions in every run. Check the image folder and JSONL files.');
+    if (ids.some(id => !images.get(id))) throw new Error('The selected folder is missing photos from your saved sample, or has duplicate filenames.');
+    runs = incoming;
+    pictures = images;
+    storageKey = key;
+    session = saved ?? {ids, grades: {}, position: 0, run: 0};
+    $('position').replaceChildren(...ids.map((id, i) => new Option((i + 1) + ' of ' + ids.length, i)));
+    $('run').replaceChildren(...runs.map((run, i) => new Option(run.label, i)));
+    $('status').textContent = ids.length + ' shared photos sampled · ' + available + ' photos with usable captions in every run'
+      + (complete.length > available ? ' · ' + (complete.length - available) + ' missing or ambiguous photo files' : '');
+    $('workspace').hidden = $('results').hidden = false;
+    $('setup').open = false;
+    save();
+    render();
+  } catch (error) { $('status').textContent = error.message; }
+  finally { submit.disabled = false; }
+});
+
+function render() {
+  const {position, run, ids, grades} = session;
+  const id = ids[position];
+  const current = runs[run];
+  const scores = grades[current.key]?.[id] ?? [];
+  $('position').value = position;
+  $('run').value = run;
+  $('prev').disabled = position === 0;
+  $('next').disabled = position === ids.length - 1;
+  $('image-id').textContent = id;
+  $('caption').textContent = current.rows.get(id).caption;
+  const image = pictures.get(id);
+  if (image !== shownImage) {
+    shownImage = image;
+    photoReady = false;
+    if (imageUrl) URL.revokeObjectURL(imageUrl);
+    const url = URL.createObjectURL(image);
+    imageUrl = url;
+    $('photo').alt = 'Traffic scene ' + id;
+    $('photo').onload = () => { if (imageUrl === url) { photoReady = true; render(); } };
+    $('photo').onerror = () => { if (imageUrl === url) $('image-id').textContent = id + ' · Photo could not be opened'; };
+    $('photo').src = url;
+  }
+  $('rubric').replaceChildren(...rubric.map(([name, ...descriptions], index) => {
+    const field = document.createElement('fieldset');
+    field.disabled = !photoReady;
+    const legend = document.createElement('legend');
+    legend.textContent = name;
+    const options = document.createElement('div');
+    options.className = 'options';
+    const hint = document.createElement('p');
+    hint.className = 'muted';
+    const showHint = score => {
+      hint.textContent = score == null
+        ? descriptions.map((description, i) => i + ' — ' + description).join(' · ')
+        : score + ' — ' + descriptions[score];
+    };
+    showHint(scores[index]);
+    descriptions.forEach((description, score) => {
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'radio';
+      input.name = 'rubric-' + index;
+      input.checked = scores[index] === score;
+      input.setAttribute('aria-label', score + ' points — ' + description);
+      input.addEventListener('change', () => {
+        const runGrades = grades[current.key] ??= Object.create(null);
+        if (!Object.hasOwn(runGrades, id)) {
+          Object.defineProperty(runGrades, id, {value: Array(rubric.length).fill(null), enumerable: true});
+        }
+        const nextScores = runGrades[id];
+        nextScores[index] = score;
+        showHint(score);
+        save();
+        updateResults();
+      });
+      label.append(input, String(score));
+      options.append(label);
+    });
+    field.append(legend, options, hint);
+    return field;
+  }));
+  updateResults();
+}
+
+function updateResults() {
+  const {ids, position, run, grades} = session;
+  const score = totalScore(grades[runs[run].key]?.[ids[position]]);
+  $('total').textContent = score === null ? 'Score all five categories to complete this response.' : score + ' / 10';
+  $('advance').disabled = runs.every(({key}) => summarize(ids, grades[key] ?? {}).count === ids.length);
+  document.querySelector('tbody').replaceChildren(...runs.map(({key, label}) => {
+    const {count, average} = summarize(ids, grades[key] ?? {});
+    const row = document.createElement('tr');
+    for (const value of [label, count + ' / ' + ids.length, average === null ? 'Pending' : average.toFixed(2)]) {
+      row.insertCell().textContent = value;
+    }
+    return row;
+  }));
+}
+
+function navigate(position, run = session.run) {
+  session.position = position;
+  session.run = run;
+  save();
+  render();
+}
+
+$('position').onchange = event => navigate(Number(event.target.value));
+$('run').onchange = event => navigate(session.position, Number(event.target.value));
+$('prev').onclick = () => navigate(session.position - 1);
+$('next').onclick = () => navigate(session.position + 1);
+$('advance').onclick = () => {
+  const {ids, run, position, grades} = session;
+  const size = runs.length;
+  const start = position * size + run;
+  for (let offset = 1; offset <= ids.length * size; offset++) {
+    const next = (start + offset) % (ids.length * size);
+    const photo = Math.floor(next / size);
+    const model = next % size;
+    if (totalScore(grades[runs[model].key]?.[ids[photo]]) === null) {
+      navigate(photo, model);
+      return;
+    }
+  }
+};
+
+$('export').onclick = () => {
+  const {ids, grades} = session;
+  const rows = [['image_id', 'model_run', 'run_sha256', ...rubric.map(([name]) => name), 'total']];
+  for (const id of ids) {
+    for (const {key, label} of runs) {
+      const scores = grades[key]?.[id] ?? Array(rubric.length).fill(null);
+      rows.push([id, label, key, ...scores, totalScore(scores)]);
+    }
+  }
+  const csv = rows.map(row => row.map(value => {
+    const text = String(value ?? '');
+    const safe = /^[=+\-@\t\r\n]/.test(text.trimStart()) ? "'" + text : text;
+    return '"' + safe.replaceAll('"', '""') + '"';
+  }).join(',')).join('\r\n');
+  const url = URL.createObjectURL(new Blob([csv], {type: 'text/csv;charset=utf-8'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'traffic-grades.csv';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+</script>
+</html>
